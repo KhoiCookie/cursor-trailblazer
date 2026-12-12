@@ -3,7 +3,16 @@
   Cursor Trailblazer
 </h1>
 
-A lightweight, click-through cursor trail for Windows, inspired by the trail in rhythm games such as osu!.
+<p align="center">
+  A lightweight, click-through cursor trail for Windows, inspired by the trail in rhythm games such as osu!.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/claude-%23D97757.svg?style=for-the-badge&logo=claude&logoColor=white" alt="Claude" />
+  <img src="https://img.shields.io/badge/c%2B%2B-%2300599C.svg?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++" />
+  <img src="https://img.shields.io/badge/LICENSE-MIT-informational?style=for-the-badge" alt="LICENSE">
+</p>
+
 
 ![Trail styles](preview.png)
 
