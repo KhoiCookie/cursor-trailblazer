@@ -22,7 +22,10 @@ Run `CursorTrailblazer.exe`, then click the tray icon to change settings. They a
 
 If the app is force-closed (for example from Task Manager) and the dot stays behind, open the app and choose **Exit** to get your normal cursor back.
 
-The trail may not show over games in exclusive fullscreen.
+Known limits:
+
+- Games and apps that draw their own cursor (such as Roblox) keep it instead of the dot.
+- The trail may not show over games in exclusive fullscreen, or over the Start menu and some other Windows panels.
 
 ## Build
 

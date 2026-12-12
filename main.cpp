@@ -92,9 +92,13 @@ void tick() {
     SIZE size = {w, h};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(gWnd, nullptr, &dst, &size, gMemDC, &src, 0, &blend, ULW_ALPHA);
-    if (!gShown) {
+    // The taskbar and many overlays are also "topmost", and whichever was raised
+    // last wins, so keep moving the trail back to the front while it's visible.
+    static double lastRaise = 0;
+    if (!gShown || t - lastRaise > 0.05) {
         SetWindowPos(gWnd, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        lastRaise = t;
         gShown = true;
     }
 }
