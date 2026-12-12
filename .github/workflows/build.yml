@@ -1,0 +1,11 @@
+name: v0.1.1
+on: [push]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile
+        run: |
+          windres app.rc -O coff -o app.res
+          g++ main.cpp app.res -o cursor-trailblazer.exe -lgdi32 -ldwmapi -mwindows -static
