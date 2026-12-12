@@ -1,0 +1,716 @@
+// The app window: layout, animations and input, in a 1280 x 700 design space.
+// Portable C++; drawing goes through Gfx, which each platform implements.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <map>
+#include <string>
+#include <vector>
+#include "model.h"
+
+namespace ui {
+
+constexpr float kWidth = 1280, kHeight = 700, kRadius = 46;
+
+struct Pt { float x, y; };
+struct Color { int r, g, b; float a = 1; };
+inline Color fade(Color c, float a) { c.a *= a; return c; }
+
+struct Gfx {
+    virtual ~Gfx() = default;
+    virtual void save() = 0;
+    virtual void restore() = 0;
+    virtual void translate(float x, float y) = 0;
+    virtual void scale(float s) = 0;
+    virtual void clip(float x, float y, float w, float h, float r) = 0;  // until restore()
+    virtual void fillPoly(const Pt* p, int n, Color c) = 0;
+    virtual void line(const Pt* p, int n, float width, Color c, bool closed) = 0;
+    // y is the top of the line box.
+    virtual void text(float x, float y, const char* utf8, float size, int weight, Color c) = 0;
+    virtual float textWidth(const char* utf8, float size, int weight) = 0;
+    // Premultiplied BGRA pixels stretched into the rectangle.
+    virtual void image(const uint32_t* px, int pw, int ph, float x, float y, float w, float h,
+                       float alpha) = 0;
+};
+
+inline std::vector<Pt> roundRect(float x, float y, float w, float h, float r) {
+    std::vector<Pt> p;
+    r = std::max(0.f, std::min(r, std::min(w, h) / 2));
+    const float cx[4] = {x + w - r, x + w - r, x + r, x + r};
+    const float cy[4] = {y + r, y + h - r, y + h - r, y + r};
+    for (int c = 0; c < 4; ++c)
+        for (int i = 0; i <= 10; ++i) {
+            float a = (c * 90 - 90 + i * 9) * 3.14159265f / 180;
+            p.push_back({cx[c] + r * std::cos(a), cy[c] + r * std::sin(a)});
+        }
+    return p;
+}
+
+enum Ease { EASE_OUT, EASE_BACK };
+
+struct Tween {
+    float from = 0, to = 0;
+    double start = 0, dur = 0;
+    Ease ease = EASE_OUT;
+    bool used = false;
+
+    float value(double t) const {
+        if (dur <= 0) return to;
+        float u = (float)std::clamp((t - start) / dur, 0.0, 1.0);
+        float e = 1 - (1 - u) * (1 - u) * (1 - u);
+        if (ease == EASE_BACK) {
+            float v = u - 1;
+            e = 1 + 2.4f * v * v * v + 1.4f * v * v;
+        }
+        return from + (to - from) * e;
+    }
+    float go(float target, double t, double d, Ease how = EASE_OUT) {
+        if (!used) { from = to = target; used = true; dur = 0; }
+        else if (target != to) { from = value(t); to = target; start = t; dur = d; ease = how; }
+        return value(t);
+    }
+    bool moving(double t) const { return dur > 0 && t - start < dur; }
+};
+
+enum Kind { NONE, PAUSE, EXIT, LEN, SIZE_, DOT, CARD, MORE, BACKBTN, USE, BIG, SEARCH, GEAR,
+            SET_CLOSE, SCRIM, PANEL, STARTUP, TOTRAY, MIN, MAXBTN, CLOSE };
+// Cards: index 0-5 are colors, 6-7 are styles.
+inline int hid(Kind k, int i = 0) { return k * 100 + i; }
+
+struct Item { const char* name; const char* desc; };
+const Item kItems[8] = {
+    {"Cyan", "Cool cyan, like a comet with good manners."},
+    {"Pink", "Bubblegum speed. Sweet, but fast."},
+    {"Gold", "For cursors that only fly first class."},
+    {"Purple", "A little bit of magic in every flick."},
+    {"Green", "Fresh, zippy and slightly radioactive."},
+    {"Rainbow", "Why pick one color when you can have them all?"},
+    {"Glow Ribbon", "One smooth streak of light that follows you around."},
+    {"Classic Dots", "The rhythm-game classic: a neat line of fading dots."}};
+
+const Color WHITE{255, 255, 255}, BG{19, 16, 29}, BOX{37, 34, 64}, EDGE{61, 53, 104},
+    DIM{109, 98, 172}, PURPLE{88, 79, 153}, CYAN{174, 232, 255}, DARK{19, 16, 29},
+    KNOB{51, 82, 95};
+
+// Opening and closing: the window drops in from the top of the screen with a
+// slight tilt, and leaves the same way. u runs from 0 to 1.
+struct Pose {
+    float drop;   // fraction of the travel still above the resting place
+    float angle;  // degrees
+};
+inline Pose slidePose(float u, bool opening) {
+    u = std::clamp(u, 0.f, 1.f);
+    float shown;
+    if (opening) {
+        float v = u - 1;  // ease out, settling with a tiny overshoot
+        shown = 1 + 1.9f * v * v * v + 0.9f * v * v;
+    } else {
+        shown = 1 - u * u * u;
+    }
+    return {1 - shown, -8.f * (1 - shown)};
+}
+
+class Ui {
+public:
+    bool animations = true;  // off when Windows animations are turned off
+
+    explicit Ui(Host& host) : host_(host) {}
+
+    // --- input, in design coordinates ---
+    int hitAt(float x, float y) const {
+        for (int i = (int)hits_.size() - 1; i >= 0; --i) {
+            const Hit& h = hits_[i];
+            if (x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h) return h.id;
+        }
+        return 0;
+    }
+    void mouseMove(float x, float y, double t) {
+        mx_ = x; my_ = y;
+        hover_ = hitAt(x, y);
+        if (drag_ == LEN || drag_ == SIZE_) slide(x);
+        if (hover_ == hid(BIG)) {
+            float lx = x - 402, ly = y - 107;
+            trail_.push_back({lx, ly, t});
+            if (trail_.size() > 200) trail_.erase(trail_.begin());
+        }
+    }
+    void mouseLeave() { hover_ = 0; mx_ = my_ = -1; }
+    void mouseDown(float x, float y, double t) {
+        mouseMove(x, y, t);
+        down_ = hover_;
+        int k = down_ / 100;
+        if (down_ != hid(SEARCH)) focus_ = false;
+        if (k == LEN || k == SIZE_) { drag_ = k; slide(x); }
+    }
+    void mouseUp(float x, float y, double t) {
+        mouseMove(x, y, t);
+        if (drag_) { drag_ = 0; down_ = 0; return; }
+        int id = hitAt(x, y);
+        if (id && id == down_) click(id, t);
+        down_ = 0;
+    }
+    void wheel(float amount) {  // positive scrolls towards later cards
+        if (!details_ && my_ >= 164 && my_ < 320 && mx_ > 394)
+            scroll_ = std::clamp(scroll_ + amount, 0.f, maxScroll_);
+    }
+    void typed(unsigned ch) {
+        if (!focus_) return;
+        if (ch == 8) {
+            while (!query_.empty() && (query_.back() & 0xC0) == 0x80) query_.pop_back();
+            if (!query_.empty()) query_.pop_back();
+        } else if (ch >= 32 && ch < 0x250 && ch != 127 && query_.size() < 30) {
+            if (ch < 128) query_ += (char)ch;
+            else { query_ += (char)(0xC0 | (ch >> 6)); query_ += (char)(0x80 | (ch & 63)); }
+        } else {
+            return;
+        }
+        details_ = false;
+        searching_ = false;
+        scroll_ = 0;
+    }
+    void escape() { settings_ = false; searching_ = false; focus_ = false; }
+
+    // --- drawing ---
+    // pixelScale is device pixels per design unit, used for the preview images.
+    void draw(Gfx& g, double t, float pixelScale) {
+        t_ = t;
+        ps_ = pixelScale;
+        hits_.clear();
+        Model& m = host_.model();
+
+        g.save();
+        rect(g, 0, 0, kWidth, kHeight, kRadius, BG);
+        sidebar(g, m);
+        rect(g, 362, 20, 7, 660, 4, {26, 22, 48});
+
+        float d = tw(dDetails_, details_ ? 1.f : 0.f, .25);
+        if (d < 0.999f) layer(g, 1 + 0.08f * d, 1 - d, !details_, false);
+        if (d > 0.001f) layer(g, 0.92f + 0.08f * d, d, details_, true);
+        searchBar(g);
+        settingsPanel(g, m);
+        windowButtons(g);
+        g.restore();
+        hover_ = hitAt(mx_, my_);
+    }
+
+private:
+    struct Hit { float x, y, w, h; int id; };
+    struct Move { float x, y; double t; };
+
+    Host& host_;
+    std::vector<Hit> hits_;
+    std::vector<Move> trail_;  // the mouse inside the big preview
+    std::vector<uint32_t> buf_;
+    double t_ = 0;
+    float ps_ = 1;
+    float mx_ = -1, my_ = -1, scroll_ = 0, maxScroll_ = 0;
+    int hover_ = 0, down_ = 0, drag_ = 0;
+    bool details_ = false, searching_ = false, focus_ = false, settings_ = false;
+    int item_ = 0;
+    double played_ = -10, wiggle_ = -10;
+    std::string query_;
+    Tween dDetails_, dSolo_, dDot_, dStart_, dTray_, dPanel_, dSearch_, dShift_;
+    std::map<int, Tween> dHover_, dMore_, dGrow_;
+
+    float tw(Tween& x, float target, double dur, Ease e = EASE_OUT) {
+        return x.go(target, t_, animations ? dur : 0, e);
+    }
+    void rect(Gfx& g, float x, float y, float w, float h, float r, Color c) {
+        std::vector<Pt> p = roundRect(x, y, w, h, r);
+        g.fillPoly(p.data(), (int)p.size(), c);
+    }
+    void outline(Gfx& g, float x, float y, float w, float h, float r, float width, Color c) {
+        std::vector<Pt> p = roundRect(x, y, w, h, r);
+        g.line(p.data(), (int)p.size(), width, c, true);
+    }
+    void stroke(Gfx& g, std::vector<Pt> p, float width, Color c) {
+        g.line(p.data(), (int)p.size(), width, c, false);
+    }
+    void centered(Gfx& g, float cx, float y, const char* s, float size, int weight, Color c) {
+        g.text(cx - g.textWidth(s, size, weight) / 2, y, s, size, weight, c);
+    }
+    void right(Gfx& g, float rx, float y, const char* s, float size, int weight, Color c) {
+        g.text(rx - g.textWidth(s, size, weight), y, s, size, weight, c);
+    }
+    void hit(float x, float y, float w, float h, int id) { hits_.push_back({x, y, w, h, id}); }
+
+    void slide(float x) {
+        int v = (int)std::lround(std::clamp((x - 31.5f) / 286.f, 0.f, 1.f) * 2);
+        int& target = drag_ == LEN ? host_.model().s.length : host_.model().s.size;
+        if (v != target) { target = v; host_.apply(); }
+    }
+
+    bool matches(int i) const {
+        std::string a = kItems[i].name, b = query_;
+        for (char& c : a) c = (char)std::tolower((unsigned char)c);
+        for (char& c : b) c = (char)std::tolower((unsigned char)c);
+        while (!b.empty() && b.front() == ' ') b.erase(b.begin());
+        while (!b.empty() && b.back() == ' ') b.pop_back();
+        return a.find(b) != std::string::npos;
+    }
+
+    bool selected(int i) const {
+        const Model& m = host_.model();
+        return i < 6 ? m.s.color == i : m.s.style == i - 6;
+    }
+    void choose(int i) {
+        Model& m = host_.model();
+        if (i < 6) m.s.color = i; else m.s.style = i - 6;
+        host_.apply();
+    }
+
+    void click(int id, double t) {
+        Model& m = host_.model();
+        int i = id % 100;
+        switch (id / 100) {
+        case PAUSE: m.paused = !m.paused; host_.apply(); break;
+        case EXIT: host_.quit(); break;
+        case DOT: m.dot = !m.dot; host_.apply(); break;
+        case CARD: choose(i); break;
+        case MORE: item_ = i; details_ = true; searching_ = false; settings_ = false;
+                   played_ = -10; trail_.clear(); break;
+        case BACKBTN: details_ = false; searching_ = false; played_ = -10; break;
+        case USE: if (!selected(item_)) { choose(item_); played_ = t; } break;
+        case SEARCH: focus_ = true; if (details_) searching_ = true; break;
+        case GEAR: settings_ = !settings_; break;
+        case SET_CLOSE: case SCRIM: settings_ = false; break;
+        case STARTUP: host_.toggleStartup(); break;
+        case TOTRAY: m.toTray = !m.toTray; host_.apply(); break;
+        case MIN: settings_ = false; host_.minimizeWindow(); break;
+        case MAXBTN: wiggle_ = t; break;
+        case CLOSE: settings_ = false; host_.closeWindow(); break;
+        }
+    }
+
+    // Renders a trail through the same rasterizer as the desktop overlay.
+    template <class F>
+    void preview(Gfx& g, float x, float y, float w, float h, const trail::Settings& s,
+                 F path, double now, double life, float alpha) {
+        std::vector<trail::Point> pts;
+        for (int i = 0; i <= 48; ++i) {
+            double pt = now - life * (1 - i / 48.0);
+            Pt p = path(pt);
+            pts.push_back({p.x * ps_, p.y * ps_, pt});
+        }
+        trailImage(g, x, y, w, h, s, pts, now, alpha);
+    }
+    void trailImage(Gfx& g, float x, float y, float w, float h, const trail::Settings& s,
+                    const std::vector<trail::Point>& pts, double now, float alpha) {
+        int pw = (int)std::ceil(w * ps_), ph = (int)std::ceil(h * ps_);
+        trail::Trail tr;
+        for (const trail::Point& p : pts) tr.add(p.x, p.y, p.t);
+        if (!tr.visible(now, s)) return;
+        buf_.assign((size_t)pw * ph, 0);
+        trail::Canvas c{buf_.data(), pw, pw, ph, 0, 0};
+        tr.draw(c, now, s, ps_ * 0.65f);
+        g.image(buf_.data(), pw, ph, x, y, pw / ps_, ph / ps_, alpha);
+    }
+
+    // The cursor at the head of a preview trail: the dot, or a normal arrow.
+    void head(Gfx& g, float x, float y, bool dot, int color, int size, float alpha) {
+        if (dot) {
+            float radius = trail::kRadii[size] * 0.65f * 1.7f;
+            int n = 2 * ((int)std::ceil(radius * ps_) + 1);
+            std::vector<uint32_t> px((size_t)n * n);
+            trail::dot(px.data(), n, radius * ps_, color);
+            for (uint32_t& v : px) {  // the rasterizer's dot has straight alpha
+                uint32_t a = v >> 24, r = (v >> 16 & 255) * a / 255,
+                         gr = (v >> 8 & 255) * a / 255, b = (v & 255) * a / 255;
+                v = a << 24 | r << 16 | gr << 8 | b;
+            }
+            g.image(px.data(), n, n, x - n / ps_ / 2, y - n / ps_ / 2, n / ps_, n / ps_, alpha);
+        } else {
+            const float v[7][2] = {{0, 0}, {0, 19}, {4.5f, 15}, {8, 22}, {11, 20.5f}, {8, 14}, {14, 14}};
+            Pt p[7];
+            for (int i = 0; i < 7; ++i) p[i] = {x + v[i][0], y + v[i][1]};
+            g.fillPoly(p, 7, fade(WHITE, alpha));
+            g.line(p, 7, 1.2f, fade({0, 0, 0}, alpha), true);
+        }
+    }
+
+    void toggle(Gfx& g, Tween& knob, float x, float y, bool on, Color off, float alpha) {
+        float v = tw(knob, on ? 1.f : 0.f, .2, EASE_BACK);
+        float c = std::clamp(v, 0.f, 1.f);
+        auto mix = [&](Color a, Color b) {
+            return Color{(int)(a.r + (b.r - a.r) * c), (int)(a.g + (b.g - a.g) * c),
+                         (int)(a.b + (b.b - a.b) * c), alpha};
+        };
+        rect(g, x, y, 64, 26, 13, mix(off, CYAN));
+        rect(g, x + 4 + 36 * v, y + 3, 20, 20, 10, mix(WHITE, KNOB));
+    }
+
+    void sidebar(Gfx& g, Model& m) {
+        // The comet icon.
+        {
+            int n = (int)std::ceil(72 * ps_);
+            std::vector<uint32_t> px((size_t)n * n);
+            trail::Canvas c{px.data(), n, n, n, 0, 0};
+            float k = n / 176.f;
+            trail::capsule(c, 56 * k, 120 * k, 36 * k, 0.6f, 104 * k, 72 * k, 72 * k, 1.f,
+                           trail::kColors[0]);
+            g.image(px.data(), n, n, 14, 14, 72, 72, 1);
+        }
+        g.text(93, 24, "Cursor Trailblazer", 23, 700, CYAN);
+        g.text(93, 54, "meow meow meow", 17, 400, CYAN);
+
+        // Pause and Exit. Exit is redundant when closing already quits.
+        float solo = tw(dSolo_, m.toTray ? 0.f : 1.f, .22, EASE_BACK);
+        rect(g, 22, 94, 305, 65, 33, BOX);
+        float pw = 152 + 153 * solo;
+        float a = std::clamp(1 - solo * 1.5f, 0.f, 1.f);
+        if (a > 0) {
+            centered(g, 251 + 30 * solo, 114, "Exit", 21, 700, fade(WHITE, a));
+            rect(g, 172, 103, 5, 47, 3, fade(BG, a));
+        }
+        centered(g, 22 + pw / 2, 114, m.paused ? "Resume" : "Pause", 21, 700, WHITE);
+        if (m.toTray) { hit(22, 94, 152, 65, hid(PAUSE)); hit(175, 94, 152, 65, hid(EXIT)); }
+        else hit(22, 94, 305, 65, hid(PAUSE));
+
+        // Live preview.
+        rect(g, 22, 179, 305, 263, 14, BOX);
+        auto circle = [](double pt) {
+            return Pt{152 + 82 * (float)std::cos(pt * 5.2), 131 + 72 * (float)std::sin(pt * 5.2)};
+        };
+        double pt = m.paused ? 0 : t_;
+        if (!m.paused)
+            preview(g, 22, 179, 305, 263, m.s, circle, pt, trail::kLifetimes[m.s.length], 1);
+        Pt h = circle(pt);
+        head(g, 22 + h.x, 179 + h.y, m.dot && !m.paused, m.s.color, m.s.size, 1);
+
+        centered(g, 174, 450, "Cursor preview", 20, 400, WHITE);
+        static const char* lengths[] = {"Short", "Medium", "Long"};
+        static const char* sizes[] = {"Small", "Medium", "Large"};
+        std::string caption = std::string(kItems[m.s.color].name) + ", " + lengths[m.s.length] +
+                              ", " + sizes[m.s.size] + ", " + kItems[6 + m.s.style].name;
+        centered(g, 174, 477, caption.c_str(), 14, 400, WHITE);
+
+        slider(g, 507, "Length", lengths[m.s.length], m.s.length, "Short", "Long", LEN);
+        slider(g, 579, "Size", sizes[m.s.size], m.s.size, "Small", "Large", SIZE_);
+
+        toggle(g, dDot_, 22, 651, m.dot, BOX, 1);
+        g.text(96, 656, "Dot Cursor", 13, 400, WHITE);
+        hit(22, 647, 150, 34, hid(DOT));
+    }
+
+    void slider(Gfx& g, float y, const char* label, const char* value, int v, const char* lo,
+                const char* hi, Kind k) {
+        g.text(22, y, label, 15, 700, WHITE);
+        right(g, 327, y, value, 15, 400, WHITE);
+        rect(g, 22, y + 28, 305, 10, 5, BOX);
+        float r = drag_ == k ? 12.f : 9.5f;
+        float x = 31.5f + 143.f * v;
+        rect(g, x - r, y + 33 - r, r * 2, r * 2, r, WHITE);
+        g.text(22, y + 46, lo, 12, 400, WHITE);
+        right(g, 327, y + 46, hi, 12, 400, WHITE);
+        hit(22, y + 20, 305, 26, hid(k));
+    }
+
+    // One of the two right-hand pages, zoomed and faded for transitions.
+    void layer(Gfx& g, float zoom, float alpha, bool active, bool isDetails) {
+        g.save();
+        g.clip(369, 0, kWidth - 369, kHeight, 0);
+        g.translate(823, 350);
+        g.scale(zoom);
+        g.translate(-823, -350);
+        size_t before = hits_.size();
+        if (isDetails) detailsPage(g, alpha);
+        else homePage(g, alpha);
+        if (!active) hits_.resize(before);
+        g.restore();
+    }
+
+    void homePage(Gfx& g, float alpha) {
+        int colors = 0, styles = 0;
+        for (int i = 0; i < 8; ++i)
+            if (matches(i)) (i < 6 ? colors : styles)++;
+        char count[32];
+        if (colors) {
+            g.text(402, 112, "Colors", 21, 700, fade(WHITE, alpha));
+            snprintf(count, sizeof count, "%d color%s", colors, colors == 1 ? "" : "s");
+            g.text(402, 140, count, 15, 400, fade(WHITE, alpha));
+        }
+        maxScroll_ = std::max(0.f, colors * 278.f - 21 - (kWidth - 402 - 12));
+        scroll_ = std::min(scroll_, maxScroll_);
+        float x = 402 - scroll_;
+        g.save();
+        g.clip(394, 160, kWidth - 394, 170, 0);
+        size_t before = hits_.size();
+        for (int i = 0; i < 6; ++i)
+            if (matches(i)) { card(g, i, x, 172, alpha); x += 278; }
+        for (size_t h = before; h < hits_.size(); ++h) {  // keep hits inside the row
+            float left = std::max(hits_[h].x, 394.f);
+            hits_[h].w = std::max(0.f, std::min(hits_[h].x + hits_[h].w, kWidth) - left);
+            hits_[h].x = left;
+        }
+        g.restore();
+
+        float shift = tw(dShift_, colors ? 0.f : -216.f, .2);
+        if (styles) {
+            g.text(402, 328 + shift, "Styles", 21, 700, fade(WHITE, alpha));
+            snprintf(count, sizeof count, "%d style%s", styles, styles == 1 ? "" : "s");
+            g.text(402, 356 + shift, count, 15, 400, fade(WHITE, alpha));
+            x = 402;
+            for (int i = 6; i < 8; ++i)
+                if (matches(i)) { card(g, i, x, 388 + shift, alpha); x += 278; }
+        }
+        if (!colors && !styles) {
+            std::string none = "No matches for \"" + query_ + "\"";
+            g.text(402, 112, none.c_str(), 21, 400, fade({169, 163, 208}, alpha));
+        }
+    }
+
+    void card(Gfx& g, int i, float x, float y, float alpha) {
+        const Model& m = host_.model();
+        bool over = hover_ == hid(CARD, i) || hover_ == hid(MORE, i);
+        y -= 4 * tw(dHover_[i], over ? 1.f : 0.f, .15);
+        float more = tw(dMore_[i], over ? 1.f : 0.f, .15);
+        rect(g, x, y, 257, 72, 12, fade(BOX, alpha));
+
+        trail::Settings s = m.s;
+        if (i < 6) s.color = i; else s.style = i - 6;
+        s.size = 1;
+        if (over) {
+            // Glides to the right, waits for the tail to catch up, repeats.
+            double phase = std::fmod(t_, 1.2);
+            auto glide = [&](double pt) {
+                double moved = std::clamp((phase - (t_ - pt)) / 0.8, 0.0, 1.0);
+                return Pt{28 + 195 * (float)moved, 36};
+            };
+            preview(g, x, y, 257, 72, s, glide, t_, trail::kLifetimes[s.length], alpha);
+            Pt h = glide(t_);
+            head(g, x + h.x, y + h.y, m.dot, s.color, 1, alpha);
+        } else {
+            auto straight = [](double pt) { return Pt{218 + (float)pt * 420, 36}; };
+            s.length = 2;
+            preview(g, x, y, 257, 72, s, straight, 0, 0.42, alpha);
+            Pt h = straight(0);
+            head(g, x + h.x, y + h.y, m.dot, s.color, 1, alpha);
+        }
+        if (selected(i)) outline(g, x - 1.5f, y - 1.5f, 260, 75, 13.5f, 3, fade(CYAN, alpha));
+        g.text(x, y + 82, kItems[i].name, 20, 700, fade(WHITE, alpha));
+        g.text(x, y + 106, "Built-in", 13, 400, fade(WHITE, alpha));
+        hit(x, y, 257, 124, hid(CARD, i));
+        if (more > 0.01f) {
+            float w = 44 * (0.6f + 0.4f * more), h = 30 * (0.6f + 0.4f * more);
+            float cx = x + 228, cy = y + 22;
+            rect(g, cx - w / 2, cy - h / 2, w, h, h / 2, fade(DARK, more * alpha));
+            for (int k = -1; k <= 1; ++k)
+                rect(g, cx + k * 8 - 2.6f, cy - 2.6f, 5.2f, 5.2f, 2.6f, fade(WHITE, more * alpha));
+        }
+        hit(x + 206, y + 7, 44, 30, hid(MORE, i));
+    }
+
+    void detailsPage(Gfx& g, float alpha) {
+        const Model& m = host_.model();
+        rect(g, 402, 30, 54, 54, 27, fade(BOX, alpha));
+        outline(g, 403.5f, 31.5f, 51, 51, 25.5f, 3, fade(EDGE, alpha));
+        stroke(g, {{433, 48}, {423, 57}, {433, 66}}, 4.5f, fade(DIM, alpha));
+        hit(402, 30, 54, 54, hid(BACKBTN));
+        g.text(470, 45, kItems[item_].name, 20, 700, fade(WHITE, alpha));
+
+        rect(g, 402, 107, 840, 184, 14, fade(BOX, alpha));
+        trail::Settings s = m.s;
+        if (item_ < 6) s.color = item_; else s.style = item_ - 6;
+        double life = trail::kLifetimes[s.length];
+        if (hover_ == hid(BIG) && !trail_.empty()) {
+            std::vector<trail::Point> pts;
+            for (const Move& v : trail_)
+                if (t_ - v.t < life) pts.push_back({v.x * ps_, v.y * ps_, v.t});
+            trailImage(g, 402, 107, 840, 184, s, pts, t_, alpha);
+            head(g, 402 + trail_.back().x, 107 + trail_.back().y, m.dot, s.color, s.size, alpha);
+        } else {
+            trail_.clear();
+            auto eight = [](double pt) {
+                return Pt{420 + 320 * (float)std::sin(pt * 2.4), 92 + 58 * (float)std::sin(pt * 4.8)};
+            };
+            preview(g, 402, 107, 840, 184, s, eight, t_, life, alpha);
+            Pt h = eight(t_);
+            head(g, 402 + h.x, 107 + h.y, m.dot, s.color, s.size, alpha);
+        }
+        hit(402, 107, 840, 184, hid(BIG));
+
+        g.text(402, 308, kItems[item_].name, 37, 800, fade(WHITE, alpha));
+        g.text(402, 357, "Built-in", 17, 400, fade(WHITE, alpha));
+        useButton(g, alpha);
+        g.text(402, 411, "Description", 23, 700, fade(WHITE, alpha));
+        g.text(402, 448, kItems[item_].desc, 17, 400, fade(WHITE, alpha));
+    }
+
+    void useButton(Gfx& g, float alpha) {
+        const float x = 1019, y = 314, w = 223, h = 62;
+        bool used = selected(item_);
+        float grow = tw(dGrow_[0], hover_ == hid(USE) && !used ? 1.f : 0.f, .15);
+        g.save();
+        g.translate(x + w / 2, y + h / 2);
+        g.scale(1 + 0.04f * grow);
+        g.translate(-x - w / 2, -y - h / 2);
+        rect(g, x, y, w, h, h / 2, fade(BOX, alpha));
+
+        double since = used && animations ? t_ - played_ : 100;
+        if (since < 0 || since > 90) since = 100;
+        if (!used) {
+            centered(g, x + w / 2, y + 14, "Use", 27, 700, fade(WHITE, alpha));
+        } else {
+            if (since < 0.12)
+                centered(g, x + w / 2, y + 14, "Use", 27, 700,
+                         fade(WHITE, alpha * (1 - (float)since / 0.12f)));
+            g.save();
+            g.clip(x, y, w, h, h / 2);
+            auto wave = [&](double dur, float lead, Color c) {
+                float u = (float)std::clamp(since / dur, 0.0, 1.0);
+                u = u * u * (3 - 2 * u);
+                float front = x - 40 + (w + 60) * u + lead;
+                std::vector<Pt> p{{x - 40, y}};
+                for (int i = 0; i <= 24; ++i) {
+                    float yy = y + h * i / 24.f;
+                    p.push_back({front + 9 * std::sin((yy - y) / 62.f * 6.2832f + (float)since * 12),
+                                 yy});
+                }
+                p.push_back({x - 40, y + h});
+                g.fillPoly(p.data(), (int)p.size(), fade(c, alpha));
+            };
+            if (since >= 0.5) {
+                rect(g, x, y, w, h, h / 2, fade(CYAN, alpha));
+            } else {
+                wave(0.45, 18, {92, 196, 238});
+                wave(0.5, 0, CYAN);
+            }
+            g.restore();
+
+            float pop = (float)std::clamp((since - 0.45) / 0.3, 0.0, 1.0);
+            if (pop > 0) {
+                float v = pop - 1;
+                float sc = 0.6f + 0.4f * (1 + 2.7f * v * v * v + 1.7f * v * v);
+                float word = (float)std::clamp((since - 0.62) / 0.2, 0.0, 1.0);
+                float tickX = x + 62;
+                g.save();
+                g.translate(x + w / 2, y + h / 2);
+                g.scale(sc);
+                g.translate(-x - w / 2, -y - h / 2);
+                float draw = (float)std::clamp((since - 0.48) / 0.22, 0.0, 1.0);
+                Pt a{tickX + 4, y + 32}, b{tickX + 11, y + 39}, c{tickX + 24, y + 24};
+                float first = std::min(1.f, draw / 0.35f), second = std::max(0.f, (draw - 0.35f) / 0.65f);
+                std::vector<Pt> tick{a, {a.x + (b.x - a.x) * first, a.y + (b.y - a.y) * first}};
+                if (second > 0)
+                    tick.push_back({b.x + (c.x - b.x) * second, b.y + (c.y - b.y) * second});
+                if (draw > 0) stroke(g, tick, 5, fade(DARK, alpha));
+                g.text(tickX + 38 - 12 * (1 - word), y + 14, "In use", 27, 700,
+                       fade(DARK, alpha * word));
+                g.restore();
+            }
+        }
+        g.restore();
+        hit(x, y, w, h, hid(USE));
+    }
+
+    void searchBar(Gfx& g) {
+        bool wide = !details_ || searching_;
+        float w = tw(dSearch_, !wide ? 54.f : details_ ? 420.f : 588.f, .25, EASE_BACK);
+        float x = 990 - w, y = 30;
+        rect(g, x, y, w, 54, 27, BOX);
+        outline(g, x + 1.5f, y + 1.5f, w - 3, 51, 25.5f, 3, EDGE);
+        std::vector<Pt> ring;
+        for (int i = 0; i < 24; ++i)
+            ring.push_back({x + 24.5f + 8.5f * std::cos(i * 0.2618f),
+                            y + 25.5f + 8.5f * std::sin(i * 0.2618f)});
+        g.line(ring.data(), 24, 2.6f, DIM, true);
+        stroke(g, {{x + 31, y + 32}, {x + 36.5f, y + 37.5f}}, 2.6f, DIM);
+        if (w > 120) {
+            g.save();
+            g.clip(x + 50, y, w - 66, 54, 0);
+            if (query_.empty()) g.text(x + 54, y + 15, "Search...", 20, 400, DIM);
+            else g.text(x + 54, y + 15, query_.c_str(), 20, 400, WHITE);
+            if (focus_ && std::fmod(t_, 1.0) < 0.55) {
+                float cx = x + 55 + (query_.empty() ? 0 : g.textWidth(query_.c_str(), 20, 400));
+                rect(g, cx, y + 15, 2, 24, 1, CYAN);
+            }
+            g.restore();
+        }
+        hit(x, y, w, 54, hid(SEARCH));
+    }
+
+    void gearIcon(Gfx& g, float cx, float cy, float turn, Color fill, Color hole) {
+        std::vector<Pt> p;
+        for (int i = 0; i < 8; ++i) {
+            const float da[4] = {-0.27f, -0.17f, 0.17f, 0.27f}, r[4] = {10, 14.5f, 14.5f, 10};
+            for (int k = 0; k < 4; ++k) {
+                float a = i * 0.7854f + da[k] + turn;
+                p.push_back({cx + r[k] * std::cos(a), cy + r[k] * std::sin(a)});
+            }
+        }
+        g.fillPoly(p.data(), (int)p.size(), fill);
+        rect(g, cx - 4.5f, cy - 4.5f, 9, 9, 4.5f, hole);
+    }
+
+    void settingsPanel(Gfx& g, Model& m) {
+        if (settings_) hit(0, 0, kWidth, kHeight, hid(SCRIM));
+        float u = tw(dPanel_, settings_ ? 1.f : 0.f, .22, EASE_BACK);
+        float c = std::clamp(u, 0.f, 1.f);
+        float x = 1002 - 216 * u, y = 30, w = 54 + 216 * u, h = 54 + 96 * u;
+        float r = 27 - c;
+        rect(g, x, y, w, h, r, BOX);
+        outline(g, x + 1.5f, y + 1.5f, w - 3, h - 3, r - 1.5f, 3, EDGE);
+        gearIcon(g, x + 27 + 5 * c, y + 27 + 5 * c, 1.5708f * c, PURPLE, BOX);
+        if (settings_) {
+            hit(x, y, w, h, hid(PANEL));
+            hit(x + 8, y + 8, 48, 48, hid(GEAR));
+        } else {
+            hit(1002, 30, 54, 54, hid(GEAR));
+        }
+        float a = std::clamp((c - 0.35f) / 0.65f, 0.f, 1.f);
+        if (a <= 0) return;
+        g.save();
+        g.clip(x, y, w, h, r);
+        g.text(848, 50, "Settings", 20, 400, fade(DIM, a));
+        stroke(g, {{1012, 50}, {1032, 70}}, 4.5f, fade(WHITE, a));
+        stroke(g, {{1032, 50}, {1012, 70}}, 4.5f, fade(WHITE, a));
+        g.text(798, 105, "Start with Windows", 13, 400, fade(WHITE, a));
+        toggle(g, dStart_, 976, 100, m.startup, DARK, a);
+        g.text(798, 141, "Close to tray", 13, 400, fade(WHITE, a));
+        toggle(g, dTray_, 976, 136, m.toTray, DARK, a);
+        g.restore();
+        if (settings_) {
+            hit(1000, 40, 44, 44, hid(SET_CLOSE));
+            hit(798, 96, 242, 34, hid(STARTUP));
+            hit(798, 132, 242, 34, hid(TOTRAY));
+        }
+    }
+
+    void windowButtons(Gfx& g) {
+        auto grow = [&](int key, int id, float cx, float cy) {
+            float s = 1 + 0.15f * tw(dGrow_[key], hover_ == id ? 1.f : 0.f, .15);
+            g.save();
+            g.translate(cx, cy);
+            g.scale(s);
+            g.translate(-cx, -cy);
+        };
+        grow(1, hid(MIN), 1098, 76);
+        rect(g, 1075, 72, 46, 7, 3.5f, EDGE);
+        g.restore();
+        hit(1070, 58, 56, 36, hid(MIN));
+
+        grow(2, hid(MAXBTN), 1160, 57);
+        std::vector<Pt> sq = roundRect(1140, 37, 40, 40, 7);
+        double u = (t_ - wiggle_) / 0.4;
+        if (animations && u >= 0 && u < 1) {  // no maximizing, just a "nope"
+            float a = 0.32f * (float)(std::sin(u * 3 * 3.14159) * (1 - u));
+            for (Pt& p : sq) {
+                float dx = p.x - 1160, dy = p.y - 57;
+                p = {1160 + dx * std::cos(a) - dy * std::sin(a), 57 + dx * std::sin(a) + dy * std::cos(a)};
+            }
+        }
+        g.fillPoly(sq.data(), (int)sq.size(), PURPLE);
+        g.restore();
+        hit(1140, 37, 40, 40, hid(MAXBTN));
+
+        grow(3, hid(CLOSE), 1225, 57);
+        stroke(g, {{1208, 40}, {1242, 74}}, 8, CYAN);
+        stroke(g, {{1242, 40}, {1208, 74}}, 8, CYAN);
+        g.restore();
+        hit(1201, 33, 48, 48, hid(CLOSE));
+    }
+};
+
+}  // namespace ui
