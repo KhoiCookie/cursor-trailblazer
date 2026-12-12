@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src="icon.png" width="40" alt="" align="center">
+  <img src="icon.png" width="40" alt="" align="top">
   Cursor Trailblazer
 </h1>
 
