@@ -11,6 +11,7 @@
   <img src="https://img.shields.io/badge/claude-%23D97757.svg?style=for-the-badge&logo=claude&logoColor=white" alt="Claude" />
   <img src="https://img.shields.io/badge/c%2B%2B-%2300599C.svg?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-informational?style=for-the-badge" alt="LICENSE">
+  <img src="https://img.shields.io/github/actions/workflow/status/KhoiCookie/cursor-trailblazer/build.yml?style=for-the-badge" alt="BUILD STATUS">
 </p>
 
 
