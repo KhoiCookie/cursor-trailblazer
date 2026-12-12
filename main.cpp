@@ -12,14 +12,14 @@ namespace {
 constexpr UINT WM_TRAY = WM_APP + 1;
 constexpr UINT_PTR kMenuTimer = 1;
 enum { ID_STYLE = 100, ID_COLOR = 200, ID_LENGTH = 300, ID_SIZE = 400,
-       ID_PAUSE = 500, ID_STARTUP, ID_EXIT };
+       ID_PAUSE = 500, ID_STARTUP, ID_EXIT, ID_DOT };
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t* kAppName = L"CursorTrailblazer";
 
 trail::Settings gSettings;
 trail::Trail gTrail;
 HWND gWnd;
-bool gPaused = false, gShown = false;
+bool gPaused = false, gShown = false, gDot = true;
 float gScale = 1.f;
 UINT gTaskbarCreated;
 wchar_t gIni[MAX_PATH];
@@ -99,6 +99,49 @@ void tick() {
     }
 }
 
+// Reload the user's own cursor scheme from Windows settings.
+void restoreCursor() { SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0); }
+
+HCURSOR makeDotCursor() {
+    const float radius = trail::kRadii[gSettings.size] * gScale * 1.15f;
+    const int n = 2 * ((int)std::ceil(radius) + 1);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = n;
+    bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!color) return nullptr;
+    trail::dot((uint32_t*)bits, n, radius, gSettings.color);
+    static const BYTE zeros[256 * 256 / 8] = {};
+    HBITMAP mask = CreateBitmap(n, n, 1, 1, zeros);
+    ICONINFO ii = {FALSE, (DWORD)(n / 2), (DWORD)(n / 2), mask, color};
+    HCURSOR cursor = (HCURSOR)CreateIconIndirect(&ii);
+    DeleteObject(mask);
+    DeleteObject(color);
+    return cursor;
+}
+
+// Swap the pointing cursors for the dot. Text, resize and busy cursors are
+// left alone so you can still tell what the mouse will do.
+void applyCursor() {
+    restoreCursor();
+    if (!gDot || gPaused) return;
+    // Arrow, cross, up arrow, hand, help, app starting.
+    const DWORD ids[] = {32512, 32515, 32516, 32649, 32651, 32650};
+    for (DWORD id : ids) {
+        HCURSOR cursor = makeDotCursor();  // SetSystemCursor takes ownership
+        if (cursor && !SetSystemCursor(cursor, id)) DestroyCursor(cursor);
+    }
+}
+
+LONG WINAPI onCrash(EXCEPTION_POINTERS*) {
+    restoreCursor();
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 HICON makeIcon() {
     const int n = 32;
     BITMAPINFO bi = {};
@@ -153,6 +196,7 @@ void loadSettings() {
     gSettings.color = read(L"color", 0, trail::kRainbow);
     gSettings.length = read(L"length", 1, 2);
     gSettings.size = read(L"size", 1, 2);
+    gDot = read(L"dot", 1, 1) != 0;
 }
 
 void saveSettings() {
@@ -165,6 +209,7 @@ void saveSettings() {
     write(L"color", gSettings.color);
     write(L"length", gSettings.length);
     write(L"size", gSettings.size);
+    write(L"dot", gDot);
 }
 
 bool startsWithWindows() {
@@ -206,6 +251,7 @@ void showMenu() {
     sub(L"Color", choiceMenu(ID_COLOR, colors, 6, gSettings.color));
     sub(L"Length", choiceMenu(ID_LENGTH, lengths, 3, gSettings.length));
     sub(L"Size", choiceMenu(ID_SIZE, sizes, 3, gSettings.size));
+    AppendMenuW(menu, MF_STRING | (gDot ? MF_CHECKED : 0), ID_DOT, L"Dot cursor");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (gPaused ? MF_CHECKED : 0), ID_PAUSE, L"Pause");
     AppendMenuW(menu, MF_STRING | (startsWithWindows() ? MF_CHECKED : 0), ID_STARTUP,
@@ -235,15 +281,22 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (id == ID_EXIT) { DestroyWindow(w); return 0; }
         if (id == ID_PAUSE) { gPaused = !gPaused; gTrail.pts.clear(); }
         else if (id == ID_STARTUP) toggleStartup();
+        else if (id == ID_DOT) gDot = !gDot;
         else if (id >= ID_SIZE) gSettings.size = id - ID_SIZE;
         else if (id >= ID_LENGTH) gSettings.length = id - ID_LENGTH;
         else if (id >= ID_COLOR) gSettings.color = id - ID_COLOR;
         else if (id >= ID_STYLE) gSettings.style = id - ID_STYLE;
         saveSettings();
+        applyCursor();
         updateTray(NIM_MODIFY);
         return 0;
     }
+    case WM_DISPLAYCHANGE: applyCursor(); break;
+    case WM_ENDSESSION:
+        if (wp) restoreCursor();
+        return 0;
     case WM_DESTROY:
+        restoreCursor();
         updateTray(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -280,11 +333,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (!gWnd) return 1;
     gTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     updateTray(NIM_ADD);
+    SetUnhandledExceptionFilter(onCrash);
+    applyCursor();  // also repairs a cursor left behind by a forced close
 
     // High-resolution timer (Windows 10 1803+), with a normal one as fallback.
     HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
-    if (!timer) return 1;
+    if (!timer) { restoreCursor(); return 1; }
 
     MSG msg;
     for (;;) {

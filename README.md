@@ -1,4 +1,7 @@
-# Cursor Trailblazer
+<h1 align="center">
+  <img src="icon.png" width="40" alt="" align="center">
+  Cursor Trailblazer
+</h1>
 
 A lightweight, click-through cursor trail for Windows, inspired by the trail in rhythm games such as osu!.
 
@@ -9,12 +12,15 @@ A lightweight, click-through cursor trail for Windows, inspired by the trail in 
 - Glow ribbon or classic dots
 - Cyan, pink, gold, purple, green or rainbow
 - Three lengths and three sizes
+- Glowing dot cursor in your chosen color (turn it off with **Dot cursor** in the tray menu)
 - Tray menu with pause, start with Windows and exit
 - Written in C++ with the Win32 API, no other libraries
 
 ## Use
 
 Run `CursorTrailblazer.exe`, then click the tray icon to change settings. They are saved in `%APPDATA%\CursorTrailblazer.ini`.
+
+If the app is force-closed (for example from Task Manager) and the dot stays behind, open the app and choose **Exit** to get your normal cursor back.
 
 The trail may not show over games in exclusive fullscreen.
 

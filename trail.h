@@ -71,6 +71,31 @@ inline void capsule(Canvas& c, float ax, float ay, float ra, float aa, float bx,
     }
 }
 
+// The dot cursor, centred in an n x n image. Straight (not premultiplied)
+// alpha, which is what Windows cursors and icons expect.
+inline void dot(uint32_t* px, int n, float radius, int color) {
+    const float core = radius * 0.5f, mid = n / 2.f;
+    for (int y = 0; y < n; ++y) {
+        for (int x = 0; x < n; ++x) {
+            float dx = x + 0.5f - mid, dy = y + 0.5f - mid;
+            float d = std::sqrt(dx * dx + dy * dy);
+            float solid = std::clamp(core - d + 0.5f, 0.f, 1.f);
+            float fall = std::clamp(1.f - (d - core) / (radius - core), 0.f, 1.f);
+            float alpha = std::max(solid, 0.85f * fall * fall);
+            float white = solid * std::clamp(1.2f - (d * d) / (core * core), 0.f, 1.f);
+            float rgb[3];
+            if (color == kRainbow)
+                hueToRgb((std::atan2(dy, dx) + 3.14159265f) * 0.95492966f, rgb);
+            else
+                for (int j = 0; j < 3; ++j) rgb[j] = kColors[color][j];
+            uint32_t out = (uint32_t)(alpha * 255.f + 0.5f) << 24;
+            for (int j = 0; j < 3; ++j)
+                out |= (uint32_t)(rgb[j] + (255 - rgb[j]) * white) << (16 - 8 * j);
+            px[y * n + x] = out;
+        }
+    }
+}
+
 class Trail {
 public:
     std::deque<Point> pts;
