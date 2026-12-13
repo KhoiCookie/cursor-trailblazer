@@ -18,4 +18,5 @@ struct Host {
     virtual void quit() = 0;
     virtual void closeWindow() = 0;
     virtual void minimizeWindow() = 0;
+    virtual void toggleMaximize() = 0;
 };

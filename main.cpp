@@ -232,6 +232,11 @@ public:
         window::minimize();
 #endif
     }
+    void toggleMaximize() override {
+#ifndef TRAY_ONLY
+        window::toggleMaximize();
+#endif
+    }
 } gApp;
 
 void openWindow() {
