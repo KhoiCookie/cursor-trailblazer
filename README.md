@@ -1,6 +1,5 @@
 <h1 align="center">
-  <img src="icon.png" width="40" alt="" align="top">
-  Cursor Trailblazer
+  <img src="READMEheader.png" alt="" align="top">
 </h1>
 
 <p align="center">
@@ -14,7 +13,7 @@
   <img src="https://img.shields.io/github/actions/workflow/status/KhoiCookie/cursor-trailblazer/build.yml?style=for-the-badge" alt="BUILD STATUS">
 </p>
 
-![hello, written by five cursor trails](preview.png)
+![readmebanner](preview.png)
 
 ## Two editions
 
