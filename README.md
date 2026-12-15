@@ -1,5 +1,8 @@
 <h1 align="center">
-  <img src="READMEheader.png" alt="" align="top">
+  <picture>
+    <source media="(max-width: 600px)" srcset="READMEmobileheader.png">
+    <img alt="Full sized Cursor Trailblazer logo" src="READMEheader.png">
+  </picture>
 </h1>
 
 <p align="center">
