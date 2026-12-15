@@ -58,7 +58,7 @@ sh build.sh
 
 ## Contributing
 
-Issues and pull requests are welcome. Ideas for a start: custom trail images and sparkles.
+Issues and pull requests are welcome. ~~Ideas for a start: custom trail images and sparkles.~~ <- we are working on it :P
 
 ## License
 
