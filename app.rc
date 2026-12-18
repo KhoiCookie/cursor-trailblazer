@@ -1,5 +1,8 @@
 1 ICON "icon.ico"
 #ifndef TRAY_ONLY
+// Icons Explorer shows for .cstr and .cstrpak files (see registerFileTypes in main.cpp)
+2 ICON "cstr.ico"
+3 ICON "cstrpak.ico"
 // Rubik, SIL Open Font License (fonts/OFL.txt). 10 = RCDATA
 101 10 "fonts/Rubik-Regular.ttf"
 102 10 "fonts/Rubik-Bold.ttf"

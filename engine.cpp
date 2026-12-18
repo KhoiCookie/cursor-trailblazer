@@ -3,7 +3,9 @@
 #define NOMINMAX
 #endif
 #include "engine.h"
+#include <cmath>
 #include <cstring>
+#include <algorithm>
 
 namespace engine {
 namespace {
@@ -12,13 +14,18 @@ HINSTANCE gInst;
 float gScale = 1.f;
 HANDLE gThread, gQuit;
 SRWLOCK gLock = SRWLOCK_INIT;
-trail::Settings gShared;  // guarded by gLock
+fx::Look gShared;  // guarded by gLock
 bool gSharedPaused = false;
 
 // Everything below belongs to the trail thread.
 HWND gWnd;
 bool gShown = false;
 trail::Trail gTrail;
+fx::Particles gSparks;
+double gLastTick = 0;
+float gLastX = 0, gLastY = 0;
+bool gHadCursor = false;
+bool gLeftDown = false, gRightDown = false;  // last seen state of the mouse buttons
 HDC gMemDC;
 HBITMAP gBitmap;
 HGDIOBJ gOldBitmap;
@@ -60,25 +67,58 @@ void hideOverlay() {
 
 void tick() {
     AcquireSRWLockShared(&gLock);
-    trail::Settings s = gShared;
-    bool paused = gSharedPaused;
+    const fx::Look look = gShared;
+    const bool paused = gSharedPaused;
     ReleaseSRWLockShared(&gLock);
 
-    double t = now();
+    const double t = now();
+    const float dt = (float)(t - gLastTick);
+    gLastTick = t;
     if (paused) {
         gTrail.pts.clear();
+        gSparks.clear();
+        gHadCursor = false;
         hideOverlay();
         return;
     }
     CURSORINFO ci = {};
     ci.cbSize = sizeof(ci);
-    if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING))
-        gTrail.add((float)ci.ptScreenPos.x, (float)ci.ptScreenPos.y, t);
-    gTrail.prune(t, s);
-    if (!gTrail.visible(t, s)) { hideOverlay(); return; }
+    const bool showing = GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING);
+    const float x = (float)ci.ptScreenPos.x, y = (float)ci.ptScreenPos.y;
+    float moved = 0;
+    if (showing) {
+        gTrail.add(x, y, t);
+        if (gHadCursor) moved = std::hypot(x - gLastX, y - gLastY);
+        gLastX = x;
+        gLastY = y;
+    }
+    gHadCursor = showing;
+    gTrail.prune(t, look.base);
+    gSparks.step(dt, x, y, moved, showing, look, gScale);
+    // Click bursts: a press that wasn't down at the last look. Windows reports
+    // the physical buttons, so swap them for left-handed settings.
+    const bool swapped = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    const bool leftNow = (GetAsyncKeyState(swapped ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0;
+    const bool rightNow = (GetAsyncKeyState(swapped ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0;
+    if (showing && look.bursts) {
+        if (leftNow && !gLeftDown) gSparks.click(x, y, false, look, gScale);
+        if (rightNow && !gRightDown) gSparks.click(x, y, true, look, gScale);
+    }
+    gLeftDown = leftNow;
+    gRightDown = rightNow;
+    const bool trailing = gTrail.visible(t, look.base);
+    if (!trailing && gSparks.empty()) { hideOverlay(); return; }
 
+    // The smallest rectangle that holds the trail and the particles.
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    gTrail.bounds(trail::kRadii[s.size] * gScale + 2, x0, y0, x1, y1);
+    bool any = trailing && gTrail.bounds(look.reach() * gScale + 2, x0, y0, x1, y1);
+    float a0, b0, a1, b1;
+    if (gSparks.bounds(look.radius() * 1.8f * gScale + 2, a0, b0, a1, b1)) {
+        x0 = any ? std::min(x0, a0) : a0;
+        y0 = any ? std::min(y0, b0) : b0;
+        x1 = any ? std::max(x1, a1) : a1;
+        y1 = any ? std::max(y1, b1) : b1;
+    }
     int left = std::max((int)std::floor(x0), GetSystemMetrics(SM_XVIRTUALSCREEN));
     int top = std::max((int)std::floor(y0), GetSystemMetrics(SM_YVIRTUALSCREEN));
     int right = std::min((int)std::ceil(x1), GetSystemMetrics(SM_XVIRTUALSCREEN) +
@@ -88,9 +128,10 @@ void tick() {
     int w = right - left, h = bottom - top;
     if (w <= 0 || h <= 0 || !ensureBuffer(w, h)) return;
 
-    for (int y = 0; y < h; ++y) memset(gPixels + (size_t)y * gBufW, 0, (size_t)w * 4);
+    for (int row = 0; row < h; ++row) memset(gPixels + (size_t)row * gBufW, 0, (size_t)w * 4);
     trail::Canvas canvas{gPixels, gBufW, w, h, (float)left, (float)top};
-    gTrail.draw(canvas, t, s, gScale);
+    fx::drawTrail(canvas, gTrail, t, look, gScale);
+    gSparks.draw(canvas, look, gScale);
     GdiFlush();
 
     POINT dst = {left, top}, src = {0, 0};
@@ -155,9 +196,9 @@ bool start(HINSTANCE inst, float scale) {
     return gThread != nullptr;
 }
 
-void set(const trail::Settings& settings, bool paused) {
+void set(const fx::Look& look, bool paused) {
     AcquireSRWLockExclusive(&gLock);
-    gShared = settings;
+    gShared = look;
     gSharedPaused = paused;
     ReleaseSRWLockExclusive(&gLock);
 }

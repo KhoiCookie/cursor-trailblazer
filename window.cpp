@@ -5,12 +5,14 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
+#include <shellapi.h>
 #include <dwmapi.h>
 #include <algorithm>
 namespace Gdiplus { using std::max; using std::min; }
 #include <gdiplus.h>
 #include <memory>
 #include <string>
+#include "library_win.h"
 #include "ui.h"
 #include "window.h"
 
@@ -43,6 +45,20 @@ public:
     }
     void translate(float x, float y) override { g->TranslateTransform(x, y); }
     void scale(float s) override { g->ScaleTransform(s, s); }
+    void rotate(float degrees) override { g->RotateTransform(degrees); }
+    void fillShape(const std::vector<std::vector<ui::Pt>>& parts, ui::Color c) override {
+        GraphicsPath path(FillModeAlternate);
+        for (const auto& part : parts)
+            if (part.size() >= 3) path.AddPolygon(points(part.data(), (int)part.size()), (INT)part.size());
+        SolidBrush brush(color(c));
+        g->FillPath(&brush, &path);
+    }
+    void gradient(float x, float y, float w, float h, ui::Color left, ui::Color right) override {
+        if (w <= 0 || h <= 0) return;
+        LinearGradientBrush brush(PointF(x, 0), PointF(x + w, 0), color(left), color(right));
+        brush.SetWrapMode(WrapModeTileFlipX);  // no stray line of the other end's color
+        g->FillRectangle(&brush, x, y, w, h);
+    }
     void clip(float x, float y, float w, float h, float r) override {
         if (r <= 0) {  // a plain rectangle is much cheaper than a path
             g->SetClip(RectF(x, y, w, h), CombineModeIntersect);
@@ -69,8 +85,52 @@ public:
         std::unique_ptr<Font> font(makeFont(size, weight));
         SolidBrush brush(color(c));
         StringFormat format(StringFormat::GenericTypographic());
-        g->DrawString(s.c_str(), -1, font.get(), PointF(x, y), &format, &brush);
+        // GDI+ puts the baseline one "cell ascent" below the top, and for Rubik
+        // that is much taller than its real ascent (it follows the Windows
+        // metrics). Move the line so the baseline always lands where the design
+        // says, which is 0.935 x size below y.
+        g->DrawString(s.c_str(), -1, font.get(), PointF(x, y - (cellAscent(weight) - 0.935f) * size), &format,
+                      &brush);
     }
+    void beginGroup() override {
+        Matrix m;
+        g->GetTransform(&m);
+        Region clip;
+        g->GetClip(&clip);
+        Group group;
+        group.parent = g;
+        group.bitmap.reset(new Bitmap(devW_, devH_, PixelFormat32bppPARGB));
+        group.graphics.reset(new Graphics(group.bitmap.get()));
+        Graphics* inner = group.graphics.get();
+        inner->SetSmoothingMode(g->GetSmoothingMode());
+        inner->SetPixelOffsetMode(g->GetPixelOffsetMode());
+        inner->SetTextRenderingHint(g->GetTextRenderingHint());
+        inner->SetInterpolationMode(g->GetInterpolationMode());
+        inner->SetTransform(&m);
+        inner->SetClip(&clip);
+        g = inner;
+        groups_.push_back(std::move(group));
+    }
+    void endGroup(float alpha) override {
+        if (groups_.empty()) return;
+        Group group = std::move(groups_.back());
+        groups_.pop_back();
+        g = group.parent;
+        ColorMatrix matrix = {{{1, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0},
+                               {0, 0, 0, std::clamp(alpha, 0.f, 1.f), 0}, {0, 0, 0, 0, 1}}};
+        ImageAttributes attributes;
+        attributes.SetColorMatrix(&matrix);
+        const GraphicsState state = g->Save();
+        const InterpolationMode was = g->GetInterpolationMode();
+        g->ResetTransform();  // the group holds device pixels
+        g->SetInterpolationMode(InterpolationModeNearestNeighbor);
+        g->SetPixelOffsetMode(PixelOffsetModeHalf);
+        g->DrawImage(group.bitmap.get(), Rect(0, 0, devW_, devH_), 0, 0, devW_, devH_, UnitPixel, &attributes);
+        g->SetInterpolationMode(was);
+        g->Restore(state);
+    }
+    // The size of the surface being drawn on, in device pixels.
+    void surface(int w, int h) { devW_ = w; devH_ = h; }
     float textWidth(const char* utf8, float size, int weight) override {
         std::wstring s = wide(utf8);
         std::unique_ptr<Font> font(makeFont(size, weight));
@@ -92,11 +152,36 @@ public:
     }
 
 private:
+    struct Group {
+        Graphics* parent = nullptr;
+        std::unique_ptr<Bitmap> bitmap;
+        std::unique_ptr<Graphics> graphics;
+    };
     std::unique_ptr<PrivateFontCollection> fonts_[3];
     FontFamily family_[3];
     bool loaded_[3] = {};
+    float cell_[3] = {0, 0, 0};  // cell ascent / em height, found on first use
+    int devW_ = 1, devH_ = 1;
+    std::vector<Group> groups_;
     std::vector<GraphicsState> states_;
     std::vector<PointF> scratch_;
+
+    // How far above the baseline GDI+ puts the top of a line, in ems.
+    float cellAscent(int weight) {
+        const int i = weight >= 800 ? 2 : weight >= 700 ? 1 : 0;
+        if (cell_[i] > 0) return cell_[i];
+        float v = 0.935f;
+        if (loaded_[i]) {
+            const INT style = family_[i].IsStyleAvailable(FontStyleRegular) ? FontStyleRegular : FontStyleBold;
+            const float em = (float)family_[i].GetEmHeight(style);
+            if (em > 0) v = (float)family_[i].GetCellAscent(style) / em;
+        } else {
+            FontFamily fallback(L"Segoe UI");
+            const float em = (float)fallback.GetEmHeight(i ? FontStyleBold : FontStyleRegular);
+            if (em > 0) v = (float)fallback.GetCellAscent(i ? FontStyleBold : FontStyleRegular) / em;
+        }
+        return cell_[i] = v;
+    }
 
     const PointF* points(const ui::Pt* p, int n) {
         scratch_.resize(n);
@@ -264,6 +349,7 @@ void drawPage(double t) {
     g.SetInterpolationMode(InterpolationModeBilinear);
     g.ScaleTransform(gScale, gScale);
     gGfx->g = &g;
+    gGfx->surface(gW, gH);
     gUi->animations = animationsOn();
     gUi->draw(*gGfx, t, gScale);
     gGfx->g = nullptr;
@@ -336,6 +422,39 @@ void point(LPARAM lp, float& x, float& y) {
     y = GET_Y_LPARAM(lp) / gScale;
 }
 
+// Ctrl+V types the clipboard's text into the field.
+void paste() {
+    if (!gUi->editingText() || !OpenClipboard(gWnd)) return;
+    std::wstring text;
+    if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+        if (const wchar_t* s = (const wchar_t*)GlobalLock(data)) {
+            const size_t most = std::min<size_t>(GlobalSize(data) / sizeof(wchar_t), 2000);
+            for (size_t i = 0; i < most && s[i]; ++i) text += s[i];
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    for (wchar_t c : text) {
+        if (c == L'\r') continue;
+        gUi->typed(c == L'\t' ? L' ' : (unsigned)c);
+    }
+}
+
+void drop(HDROP handle) {
+    std::vector<std::string> paths;
+    const UINT count = std::min<UINT>(DragQueryFileW(handle, 0xFFFFFFFF, nullptr, 0), (UINT)wk::kMaxPackItems);
+    for (UINT i = 0; i < count; ++i) {
+        std::wstring path(DragQueryFileW(handle, i, nullptr, 0) + 1, L'\0');
+        DragQueryFileW(handle, i, &path[0], (UINT)path.size());
+        paths.push_back(library::utf8(path.c_str()));
+    }
+    DragFinish(handle);
+    if (gUi && gState == SHOWN && !paths.empty()) {
+        SetForegroundWindow(gWnd);
+        gUi->dropped(paths);
+    }
+}
+
 LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     float x, y;
     bool live = gUi && gState == SHOWN;  // no input while sliding
@@ -384,20 +503,28 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         point(lp, x, y);
         gUi->mouseUp(x, y, now());
         return 0;
-    case WM_MOUSEWHEEL:
-        if (live) gUi->wheel(-GET_WHEEL_DELTA_WPARAM(wp) / 120.f * 139);
+    case WM_MOUSEWHEEL:  // with Shift, scrolls a row of cards sideways
+        if (live)
+            gUi->wheel(-GET_WHEEL_DELTA_WPARAM(wp) / 120.f * 139, (GET_KEYSTATE_WPARAM(wp) & MK_SHIFT) != 0);
         return 0;
     case WM_MOUSEHWHEEL:
-        if (live) gUi->wheel(GET_WHEEL_DELTA_WPARAM(wp) / 120.f * 139);
+        if (live) gUi->wheel(GET_WHEEL_DELTA_WPARAM(wp) / 120.f * 139, true);
         return 0;
     case WM_CHAR:
-        if (live) gUi->typed((unsigned)wp);
+        if (live) {
+            if (wp == 22) paste();  // Ctrl+V
+            else gUi->typed((unsigned)wp);
+        }
+        return 0;
+    case WM_DROPFILES:
+        drop((HDROP)wp);
         return 0;
     case WM_KEYDOWN:
         if (live && wp == VK_ESCAPE) gUi->escape();
         return 0;
     case WM_CLOSE:  // Alt+F4 and the taskbar behave like the X button
-        if (gHost) gHost->closeWindow();
+        if (gUi && gState == SHOWN && !IsIconic(w)) gUi->requestClose();
+        else if (gHost) gHost->closeWindow();
         return 0;
     }
     return DefWindowProcW(w, msg, wp, lp);
@@ -430,8 +557,11 @@ bool init(HINSTANCE inst, Host& host, float dpiScale) {
     gWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, wc.lpszClassName, L"Cursor Trailblazer",
                            WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, gW, gH,
                            nullptr, nullptr, inst, nullptr);
+    if (gWnd) DragAcceptFiles(gWnd, TRUE);
     return gWnd != nullptr;
 }
+
+HWND handle() { return gWnd; }
 
 void open() {
     if (!gWnd) return;
@@ -468,6 +598,15 @@ void close(bool thenQuit, HWND owner) {
     gSnapped = false;
 }
 
+// Files handed over by Explorer (a double click on a .cstr) wait here until
+// the window has finished sliding in, then are imported like dropped ones.
+std::vector<std::string> gPending;
+
+void openFiles(const std::vector<std::string>& paths) {
+    gPending = paths;
+    open();
+}
+
 void minimize() { ShowWindow(gWnd, SW_MINIMIZE); }
 
 void toggleMaximize() {
@@ -491,6 +630,11 @@ void refresh() { gLastFrame = 0; }
 
 int frame() {
     if (!gWnd || gState == HIDDEN || IsIconic(gWnd)) return -1;
+    if (gState == SHOWN && gUi && !gPending.empty()) {
+        std::vector<std::string> paths;
+        paths.swap(gPending);
+        gUi->dropped(paths);
+    }
     // In use or sliding: one frame per screen refresh.
     if (gState != SHOWN || GetForegroundWindow() == gWnd) {
         render();

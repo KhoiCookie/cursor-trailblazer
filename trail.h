@@ -38,7 +38,7 @@ inline void hueToRgb(float hue, float out[3]) {
 
 // A tapered capsule. Overlaps keep the strongest alpha, so joints never band.
 inline void capsule(Canvas& c, float ax, float ay, float ra, float aa, float bx,
-                    float by, float rb, float ab, const float rgb[3]) {
+                    float by, float rb, float ab, const float rgb[3], float glow = 1) {
     ax -= c.originX; bx -= c.originX; ay -= c.originY; by -= c.originY;
     float R = std::max(ra, rb);
     int x0 = std::max(0, (int)std::floor(std::min(ax, bx) - R));
@@ -58,7 +58,7 @@ inline void capsule(Canvas& c, float ax, float ay, float ra, float aa, float bx,
             float d = std::sqrt(d2);
             float fall = 1.f - d / r;
             float core = std::clamp(r * 0.42f - d + 0.5f, 0.f, 1.f);
-            float alpha = (aa + (ab - aa) * t) * std::max(core, std::min(1.f, fall * (0.45f + 0.65f * fall)));
+            float alpha = (aa + (ab - aa) * t) * std::max(core, std::min(1.f, fall * (0.45f + 0.65f * fall) * glow));
             uint32_t a = (uint32_t)(alpha * 255.f + 0.5f);
             if (a <= (row[x] >> 24)) continue;
             float age = aa + (ab - aa) * t;
@@ -73,7 +73,7 @@ inline void capsule(Canvas& c, float ax, float ay, float ra, float aa, float bx,
 
 // The dot cursor, centred in an n x n image. Straight (not premultiplied)
 // alpha, which is what Windows cursors and icons expect.
-inline void dot(uint32_t* px, int n, float radius, int color) {
+inline void dot(uint32_t* px, int n, float radius, const float color[3], bool rainbow) {
     const float core = radius * 0.5f, mid = n / 2.f;
     for (int y = 0; y < n; ++y) {
         for (int x = 0; x < n; ++x) {
@@ -84,10 +84,10 @@ inline void dot(uint32_t* px, int n, float radius, int color) {
             float alpha = std::max(solid, 0.85f * fall * fall);
             float white = solid * std::clamp(1.2f - (d * d) / (core * core), 0.f, 1.f);
             float rgb[3];
-            if (color == kRainbow)
+            if (rainbow)
                 hueToRgb((std::atan2(dy, dx) + 3.14159265f) * 0.95492966f, rgb);
             else
-                for (int j = 0; j < 3; ++j) rgb[j] = kColors[color][j];
+                for (int j = 0; j < 3; ++j) rgb[j] = color[j];
             uint32_t out = (uint32_t)(alpha * 255.f + 0.5f) << 24;
             for (int j = 0; j < 3; ++j)
                 out |= (uint32_t)(rgb[j] + (255 - rgb[j]) * white) << (16 - 8 * j);
@@ -130,59 +130,6 @@ public:
         float bx = pad + (x1 - x0) * 0.08f, by = pad + (y1 - y0) * 0.08f;
         x0 -= bx; y0 -= by; x1 += bx; y1 += by;
         return true;
-    }
-
-    void draw(Canvas& c, double now, const Settings& s, float scale) const {
-        if (!visible(now, s)) return;
-        const double life = kLifetimes[s.length];
-        const float radius = kRadii[s.size] * scale;
-        const int n = (int)pts.size();
-        float carry = 0;  // distance since the last dot
-
-        // Walk from the head backwards so dots stay anchored to the cursor.
-        for (int i = n - 2; i >= 0; --i) {
-            const Point& p0 = pts[std::min(i + 2, n - 1)];
-            const Point& p1 = pts[i + 1];
-            const Point& p2 = pts[i];
-            const Point& p3 = pts[std::max(i - 1, 0)];
-            float len = std::hypot(p2.x - p1.x, p2.y - p1.y);
-            int steps = std::max(1, (int)(len / (s.style == 0 ? 6.f : 3.f)));
-            float px = p1.x, py = p1.y;
-            double pt = p1.t;
-            for (int k = 1; k <= steps; ++k) {
-                float u = (float)k / steps, u2 = u * u, u3 = u2 * u;
-                auto spline = [&](float a, float b, float cc, float d) {
-                    return 0.5f * (2 * b + (cc - a) * u + (2 * a - 5 * b + 4 * cc - d) * u2 +
-                                   (3 * b - a - 3 * cc + d) * u3);
-                };
-                float qx = spline(p0.x, p1.x, p2.x, p3.x);
-                float qy = spline(p0.y, p1.y, p2.y, p3.y);
-                double qt = p1.t + (p2.t - p1.t) * u;
-
-                float f0 = std::clamp(1.f - (float)((now - pt) / life), 0.f, 1.f);
-                float f1 = std::clamp(1.f - (float)((now - qt) / life), 0.f, 1.f);
-                float rgb[3];
-                if (s.color == kRainbow)
-                    hueToRgb((float)std::fmod(qt * 14.0, 6.0), rgb);
-                else
-                    for (int j = 0; j < 3; ++j) rgb[j] = kColors[s.color][j];
-
-                if (f0 > 0.f || f1 > 0.f) {
-                    if (s.style == 0) {
-                        capsule(c, px, py, radius * (0.35f + 0.65f * f0), f0,
-                                qx, qy, radius * (0.35f + 0.65f * f1), f1, rgb);
-                    } else {
-                        carry += std::hypot(qx - px, qy - py);
-                        if (carry >= radius * 0.9f) {
-                            carry = 0;
-                            float r = radius * (0.45f + 0.45f * f1);
-                            capsule(c, qx, qy, r, f1, qx, qy, r, f1, rgb);
-                        }
-                    }
-                }
-                px = qx; py = qy; pt = qt;
-            }
-        }
     }
 };
 
